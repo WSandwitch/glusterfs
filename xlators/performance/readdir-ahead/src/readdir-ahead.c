@@ -132,20 +132,33 @@ __rda_inode_ctx_update_iatts(inode_t *inode, xlator_t *this,
         gf_uuid_copy(ctx_p->statbuf.ia_gfid, tmp_stat->ia_gfid);
         ctx_p->statbuf.ia_type = tmp_stat->ia_type;
         GF_ATOMIC_INC(ctx_p->generation);
+    } else if (stbuf_out != stbuf_in) {
+        /* Modification fop callbacks pass the post-op iatt from the
+         * child as stbuf_in and a separate stack variable as stbuf_out.
+         * Replicated bricks have independent clocks, so ctime cannot
+         * reliably order this iatt against the cached one.  Accept the
+         * completed fop's iatt: rejecting it would leave/pass on a
+         * stale size (typically 0 after create/truncate), and readdirp
+         * would later propagate it.
+         */
+        ctx_p->statbuf = *stbuf_in;
     } else {
+        /* Readdirp fill passes the same pointer for stbuf_in and
+         * stbuf_out.  stbuf_in is a directory snapshot which may be
+         * older than a concurrent write; keep the cached iatt if the
+         * snapshot is older and copy the newer cached iatt back into
+         * the dirent so upper layers do not see a stale size.
+         */
         if (ctx_p->statbuf.ia_ctime) {
-            if (stbuf_in->ia_ctime < ctx_p->statbuf.ia_ctime) {
+            if ((stbuf_in->ia_ctime < ctx_p->statbuf.ia_ctime) ||
+                ((stbuf_in->ia_ctime == ctx_p->statbuf.ia_ctime) &&
+                 (stbuf_in->ia_ctime_nsec <
+                  ctx_p->statbuf.ia_ctime_nsec))) {
                 goto out;
             }
-
-            if ((stbuf_in->ia_ctime == ctx_p->statbuf.ia_ctime) &&
-                (stbuf_in->ia_ctime_nsec < ctx_p->statbuf.ia_ctime_nsec)) {
-                goto out;
-            }
-        } else {
-            if ((generation != -1) &&
-                (generation != GF_ATOMIC_GET(ctx_p->generation)))
-                goto out;
+        } else if ((generation != -1) &&
+                   (generation != GF_ATOMIC_GET(ctx_p->generation))) {
+            goto out;
         }
 
         ctx_p->statbuf = *stbuf_in;

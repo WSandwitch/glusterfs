@@ -519,23 +519,31 @@ mdc_inode_iatt_set_validate(xlator_t *this, inode_t *inode, struct iatt *prebuf,
          * to any date), also ctime gets updates when atime/mtime
          * changes, hence check for ctime only.
          */
-        if (mdc->md_ctime > iatt->ia_ctime) {
+        if ((mdc->md_ctime > iatt->ia_ctime) ||
+            ((mdc->md_ctime == iatt->ia_ctime) &&
+             (mdc->md_ctime_nsec > iatt->ia_ctime_nsec))) {
+            /* The incoming iatt appears older than the cached one.
+             * With replicated bricks whose clocks are not perfectly
+             * synchronized this can happen even for the reply of a
+             * write/read we just completed (e.g. the create reply
+             * came from another brick with a slightly faster clock).
+             * Keeping the old cached iatt in that case leaves a stale
+             * size (typically 0) visible to stat() until some other
+             * operation refreshes the cache.  Instead of silently
+             * discarding the update, invalidate the cache and bump
+             * the generation so that older in-flight replies cannot
+             * re-populate it.  The next stat/lookup will go to the
+             * bricks and return current attributes.
+             */
+            mdc->ia_time = 0;
+            mdc->valid = _gf_false;
+            gen = __mdc_inc_generation(this, mdc);
+            mdc->generation = (gen & 0xffffffff);
             UNLOCK(&mdc->lock);
             gf_msg_callingfn(this->name, GF_LOG_DEBUG, EINVAL,
                              MD_CACHE_MSG_DISCARD_UPDATE,
                              "discarding the iatt validate "
-                             "request (%s)",
-                             uuid_utoa(inode->gfid));
-            mdc = NULL;
-            goto out;
-        }
-        if ((mdc->md_ctime == iatt->ia_ctime) &&
-            (mdc->md_ctime_nsec > iatt->ia_ctime_nsec)) {
-            UNLOCK(&mdc->lock);
-            gf_msg_callingfn(this->name, GF_LOG_DEBUG, EINVAL,
-                             MD_CACHE_MSG_DISCARD_UPDATE,
-                             "discarding the iatt validate "
-                             "request(ctime_nsec) (%s)",
+                             "request and invalidating cache (%s)",
                              uuid_utoa(inode->gfid));
             mdc = NULL;
             goto out;
