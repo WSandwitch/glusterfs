@@ -22,6 +22,11 @@
 #ifdef __NetBSD__
 #undef open /* in perfuse.h, pulled from mount-gluster-compat.h */
 #endif
+
+#define GF_FUSE_MAX_WRITE (1U << 20)
+#define GF_FUSE_MAX_READ (1U << 20)
+#define GF_FUSE_MAX_PAGES (GF_FUSE_MAX_WRITE / 4096U)
+
 typedef struct _fuse_async {
     struct iobuf *iobuf;
     fuse_in_header_t *finh;
@@ -5144,10 +5149,14 @@ fuse_init(xlator_t *this, fuse_in_header_t *finh, void *msg,
     priv->proto_minor = fini->minor;
 
     fino.major = FUSE_KERNEL_VERSION;
-    fino.minor = FUSE_KERNEL_MINOR_VERSION;
+    fino.minor = 28;
     fino.max_readahead = 1 << 17;
-    fino.max_write = 1 << 17;
+    fino.max_write = GF_FUSE_MAX_WRITE;
     fino.flags = FUSE_ASYNC_READ | FUSE_POSIX_LOCKS;
+    if (fini->minor >= 6 && (fini->flags & FUSE_MAX_PAGES)) {
+        fino.flags |= FUSE_MAX_PAGES;
+        fino.max_pages = GF_FUSE_MAX_PAGES;
+    }
 #if FUSE_KERNEL_MINOR_VERSION >= 17
     if (fini->minor >= 17)
         fino.flags |= FUSE_FLOCK_LOCKS;
@@ -6087,7 +6096,7 @@ fuse_thread_proc(void *data)
 
     THIS = this;
 
-    psize = ((struct iobuf_pool *)this->ctx->iobuf_pool)->default_page_size;
+    psize = GF_FUSE_MAX_WRITE;
     priv->msg0_len_p = &msg0_size;
 
     for (;;) {
@@ -6139,11 +6148,9 @@ fuse_thread_proc(void *data)
         if (priv->init_recvd)
             fuse_graph_sync(this);
 
-        /* TODO: This place should always get maximum supported buffer
-           size from 'fuse', which is as of today 128KB. If we bring in
-           support for higher block sizes support, then we should be
-           changing this one too */
-        iobuf = iobuf_get(this->ctx->iobuf_pool);
+        /* Buffer must be large enough for the maximum write size
+           negotiated with the kernel. */
+        iobuf = iobuf_get2(this->ctx->iobuf_pool, psize);
 
         /* Add extra 512 byte to the first iov so that it can
          * accommodate "ordinary" non-write requests. It's not
@@ -6936,11 +6943,12 @@ init(xlator_t *this_xl)
         goto cleanup_exit;
     }
 
-    gf_asprintf(&mnt_args, "%s%s%s%sallow_other,max_read=131072",
+    gf_asprintf(&mnt_args, "%s%s%s%sallow_other,max_read=%u",
                 priv->acl ? "" : "default_permissions,",
                 priv->read_only ? "ro," : "",
                 priv->fuse_mountopts ? priv->fuse_mountopts : "",
-                priv->fuse_mountopts ? "," : "");
+                priv->fuse_mountopts ? "," : "",
+                GF_FUSE_MAX_READ);
     if (!mnt_args)
         goto cleanup_exit;
 
