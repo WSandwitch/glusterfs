@@ -2242,6 +2242,38 @@ afr_least_latency_times_pending_reads_child(afr_private_t *priv,
     return child;
 }
 
+#define AFR_LOCAL_READ_BIAS 4
+
+static int
+afr_local_biased_child(afr_private_t *priv, unsigned char *readable)
+{
+    int i = 0;
+    int child = -1;
+    int64_t pending_read = 0;
+    int64_t score = 0;
+    int64_t best_score = 0;
+    gf_boolean_t local = _gf_false;
+    gf_boolean_t best_local = _gf_false;
+
+    for (i = 0; i < priv->child_count; i++) {
+        if (AFR_IS_ARBITER_BRICK(priv, i) || !readable[i])
+            continue;
+
+        pending_read = GF_ATOMIC_GET(priv->pending_reads[i]);
+        local = priv->local[i] ? _gf_true : _gf_false;
+        score = pending_read + (local ? 0 : AFR_LOCAL_READ_BIAS);
+
+        if (child == -1 || score < best_score ||
+            (score == best_score && local && !best_local)) {
+            best_score = score;
+            best_local = local;
+            child = i;
+        }
+    }
+
+    return child;
+}
+
 static int
 afr_hash_child(afr_read_subvol_args_t *args, afr_private_t *priv,
                unsigned char *readable)
@@ -2287,6 +2319,9 @@ afr_hash_child(afr_read_subvol_args_t *args, afr_private_t *priv,
             break;
         case AFR_READ_POLICY_LOAD_LATENCY_HYBRID:
             child = afr_least_latency_times_pending_reads_child(priv, readable);
+            break;
+        case AFR_READ_POLICY_LOCAL_BIAS:
+            child = afr_local_biased_child(priv, readable);
             break;
     }
 
@@ -3165,6 +3200,11 @@ afr_local_discovery_cbk(call_frame_t *frame, void *cookie, xlator_t *this,
         /* Don't set arbiter as read child. */
         if (AFR_IS_ARBITER_BRICK(priv, child_index))
             goto out;
+        /* With choose-local off, discovery only records locality for
+           AFR_READ_POLICY_LOCAL_BIAS; read_child would override the
+           load-aware selection. */
+        if (!priv->choose_local)
+            goto out;
         gf_msg(this->name, GF_LOG_INFO, 0, AFR_MSG_LOCAL_CHILD,
                "selecting local read_child %s",
                priv->children[child_index]->name);
@@ -3845,7 +3885,9 @@ afr_discover(call_frame_t *frame, xlator_t *this, loc_t *loc, dict_t *xattr_req)
     }
 
     if (__is_root_gfid(loc->inode->gfid)) {
-        if (priv->choose_local && !priv->did_discovery) {
+        if ((priv->choose_local ||
+             priv->hash_mode == AFR_READ_POLICY_LOCAL_BIAS) &&
+            !priv->did_discovery) {
             /* Logic to detect which subvolumes of AFR are
                local, in order to prefer them for reads
             */

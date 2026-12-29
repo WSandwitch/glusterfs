@@ -111,6 +111,7 @@ typedef enum {
     AFR_READ_POLICY_LESS_LOAD,
     AFR_READ_POLICY_LEAST_LATENCY,
     AFR_READ_POLICY_LOAD_LATENCY_HYBRID,
+    AFR_READ_POLICY_LOCAL_BIAS,
 } afr_read_hash_mode_t;
 
 typedef enum {

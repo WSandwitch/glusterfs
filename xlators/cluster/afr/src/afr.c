@@ -175,6 +175,7 @@ reconfigure(xlator_t *this, dict_t *options)
     gf_boolean_t consistent_io = _gf_false;
     gf_boolean_t choose_local_old = _gf_false;
     gf_boolean_t enabled_old = _gf_false;
+    afr_read_hash_mode_t hash_mode_old = 0;
 
     priv = this->private;
 
@@ -232,7 +233,13 @@ reconfigure(xlator_t *this, dict_t *options)
             priv->did_discovery = _gf_false;
     }
 
+    hash_mode_old = priv->hash_mode;
     GF_OPTION_RECONF("read-hash-mode", priv->hash_mode, options, uint32, out);
+
+    if (hash_mode_old != priv->hash_mode &&
+        (hash_mode_old == AFR_READ_POLICY_LOCAL_BIAS ||
+         priv->hash_mode == AFR_READ_POLICY_LOCAL_BIAS))
+        priv->did_discovery = _gf_false;
 
     if (read_subvol) {
         index = xlator_subvolume_index(this, read_subvol);
@@ -853,7 +860,7 @@ struct volume_options options[] = {
     {.key = {"read-hash-mode"},
      .type = GF_OPTION_TYPE_INT,
      .min = 0,
-     .max = 5,
+     .max = 6,
      .default_value = "1",
      .op_version = {2},
      .flags = OPT_FLAG_CLIENT_OPT | OPT_FLAG_SETTABLE | OPT_FLAG_DOC,
@@ -869,7 +876,11 @@ struct volume_options options[] = {
          "3 = brick having the least outstanding read requests.\n"
          "4 = brick having the least network ping latency.\n"
          "5 = Hybrid mode between 3 and 4, ie least value among "
-         "network-latency multiplied by outstanding-read-requests."},
+         "network-latency multiplied by outstanding-read-requests.\n"
+         "6 = Local-priority least outstanding reads: prefer a local "
+         "brick, but spill reads to remote bricks when local pending "
+         "reads exceed remote pending reads by more than "
+         "AFR_LOCAL_READ_BIAS."},
     {
         .key = {"choose-local"},
         .type = GF_OPTION_TYPE_BOOL,
