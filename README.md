@@ -29,6 +29,48 @@
   Gluster is a software defined distributed storage that can scale to several
   petabytes. It provides interfaces for object, block and file storage.
 
+## Local fork modifications
+
+This repository is a fork of [gluster/glusterfs](https://github.com/gluster/glusterfs)
+(branch `rw1m-localbias`, based on upstream `release-11`, commit
+`9b408556bc` = v11.2 plus later backports). The following changes are applied
+on top of upstream:
+
+### FUSE 1 MiB read/write requests (`d6c5de0d8b`)
+
+- Raise FUSE `max_read` and `max_write` from 128 KiB to 1 MiB, negotiate
+  `FUSE_MAX_PAGES` (256 pages) with the kernel, use FUSE protocol minor 28,
+  size the FUSE iobuf for the maximum write and mount with
+  `max_read=1048576`.
+- Files: `contrib/fuse-include/fuse_kernel.h`,
+  `xlators/mount/fuse/src/fuse-bridge.c`.
+
+### AFR read-hash-mode 6: local-biased least-pending reads (`e2badf4201`)
+
+- New value `6` for `cluster.read-hash-mode`. Each readable child gets score
+  `pending_reads + (local ? 0 : AFR_LOCAL_READ_BIAS)`, with
+  `AFR_LOCAL_READ_BIAS = 4`; local bricks win ties and reads spill to remote
+  bricks once local pending reads exceed remote pending reads by more than the
+  bias.
+- Local brick discovery is performed for this mode even when `choose-local`
+  is `off` (the mode is intended to be used with `choose-local off`). Clients
+  without a local brick in the replica set fall back to least-pending
+  selection (mode 3 behavior).
+- Files: `xlators/cluster/afr/src/afr.h`,
+  `xlators/cluster/afr/src/afr.c`,
+  `xlators/cluster/afr/src/afr-common.c`.
+
+### md-cache / readdir-ahead: stale iatt on ctime skew (`7e84811a5c`)
+
+- Replicated bricks have independent clocks, so a completed write after
+  create/truncate can carry an apparently older ctime. `md-cache` now
+  invalidates the cached iatt and bumps the generation instead of discarding
+  the update; `readdir-ahead` accepts the completed fop iatt for modification
+  callbacks and keeps the cached iatt for older directory snapshots from
+  readdirp.
+- Files: `xlators/performance/md-cache/src/md-cache.c`,
+  `xlators/performance/readdir-ahead/src/readdir-ahead.c`.
+
 ## Development
   The development workflow is documented in [Contributors guide](CONTRIBUTING.md)
 
