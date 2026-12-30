@@ -112,6 +112,7 @@ typedef enum {
     AFR_READ_POLICY_LEAST_LATENCY,
     AFR_READ_POLICY_LOAD_LATENCY_HYBRID,
     AFR_READ_POLICY_LOCAL_BIAS,
+    AFR_READ_POLICY_DISK_UTIL,
 } afr_read_hash_mode_t;
 
 typedef enum {
@@ -233,6 +234,16 @@ typedef struct _afr_private {
     afr_favorite_child_policy fav_child_policy; /*Policy to use for automatic
                                               resolution of split-brains.*/
     afr_read_hash_mode_t hash_mode; /* for when read_child is not set */
+    uint32_t read_load_sticky_time;
+    uint32_t read_load_hysteresis;
+    gf_lock_t brick_load_lock;
+    unsigned char *brick_load_state;
+    unsigned char *brick_load_inflight;
+    double *brick_load_util;
+    uint64_t *brick_load_ts;
+    uint64_t *brick_load_retry_ts;
+    gf_timer_t *brick_load_timer;
+    gf_boolean_t brick_load_timer_enabled;
 
     int32_t *last_event;
 
@@ -427,6 +438,8 @@ typedef struct _afr_inode_lock_t {
 typedef struct _afr_inode_ctx {
     uint64_t read_subvol;
     uint64_t write_subvol;
+    int sticky_read_child;
+    uint64_t sticky_read_ts;
     int lock_count;
     int spb_choice;
     gf_timer_t *timer;
@@ -951,7 +964,15 @@ afr_inode_need_refresh_set(inode_t *inode, xlator_t *this);
 int
 afr_read_subvol_select_by_policy(inode_t *inode, xlator_t *this,
                                  unsigned char *readable,
-                                 afr_read_subvol_args_t *args);
+                                 afr_read_subvol_args_t *args,
+                                 gf_boolean_t for_read);
+
+void
+afr_brick_load_timer_update(xlator_t *this);
+void
+afr_brick_load_timer_stop(xlator_t *this);
+void
+afr_brick_load_reset_child(xlator_t *this, int child_index);
 
 int
 afr_read_subvol_get(inode_t *inode, xlator_t *this, int *subvol_p,

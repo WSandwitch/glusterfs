@@ -1196,6 +1196,9 @@ posix_handle_pair(xlator_t *this, loc_t *loc, const char *real_path, char *key,
     if (XATTR_IS_PATHINFO(key)) {
         ret = -EACCES;
         goto out;
+    } else if (!strcmp(key, GF_XATTR_BRICK_LOAD_KEY)) {
+        ret = -EACCES;
+        goto out;
     } else if (posix_is_gfid2path_xattr(key)) {
         ret = -ENOTSUP;
         goto out;
@@ -1271,6 +1274,9 @@ posix_fhandle_pair(call_frame_t *frame, xlator_t *this, int fd, char *key,
     int ret = 0;
 
     if (XATTR_IS_PATHINFO(key)) {
+        ret = -EACCES;
+        goto out;
+    } else if (!strcmp(key, GF_XATTR_BRICK_LOAD_KEY)) {
         ret = -EACCES;
         goto out;
     } else if (posix_is_gfid2path_xattr(key)) {

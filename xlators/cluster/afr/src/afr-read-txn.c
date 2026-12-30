@@ -287,8 +287,8 @@ afr_read_txn_refresh_done(call_frame_t *frame, xlator_t *this, int err)
         return 0;
     }
 
-    read_subvol = afr_read_subvol_select_by_policy(inode, this, local->readable,
-                                                   NULL);
+    read_subvol = afr_read_subvol_select_by_policy(
+        inode, this, local->readable, NULL, local->op == GF_FOP_READ);
     if (read_subvol == -1) {
         err = EIO;
         goto readfn;
@@ -457,8 +457,8 @@ afr_read_txn(call_frame_t *frame, xlator_t *this, inode_t *inode,
            of copies */
         goto refresh;
 
-    read_subvol = afr_read_subvol_select_by_policy(inode, this, local->readable,
-                                                   NULL);
+    read_subvol = afr_read_subvol_select_by_policy(
+        inode, this, local->readable, NULL, local->op == GF_FOP_READ);
 
     if (read_subvol < 0 || read_subvol > priv->child_count) {
         gf_msg_debug(this->name, 0,

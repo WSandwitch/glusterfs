@@ -3659,10 +3659,39 @@ posix_getxattr(call_frame_t *frame, xlator_t *this, loc_t *loc,
     VALIDATE_OR_GOTO(this->private, out);
 
     SET_FS_ID(frame->root->uid, frame->root->gid);
+    priv = this->private;
+
+    if (name && strcmp(name, GF_XATTR_BRICK_LOAD_KEY) == 0) {
+        char *load = posix_brick_load_value(this);
+        if (!load) {
+            op_ret = -1;
+            op_errno = ENODATA;
+            goto out;
+        }
+        dict = dict_new();
+        if (!dict) {
+            GF_FREE(load);
+            op_ret = -1;
+            op_errno = ENOMEM;
+            goto out;
+        }
+        size = strlen(load);
+        ret = dict_set_dynptr(dict, (char *)name, load, size);
+        if (ret < 0) {
+            GF_FREE(load);
+            dict_unref(dict);
+            dict = NULL;
+            op_ret = -1;
+            op_errno = -ret;
+            goto out;
+        }
+        op_ret = size;
+        goto out;
+    }
+
     MAKE_INODE_HANDLE(real_path, this, loc, NULL);
 
     op_ret = -1;
-    priv = this->private;
 
     ret = posix_handle_georep_xattrs(frame, name, &op_errno, _gf_true);
     if (ret == -1) {
@@ -4186,6 +4215,34 @@ posix_fgetxattr(call_frame_t *frame, xlator_t *this, fd_t *fd, const char *name,
     VALIDATE_OR_GOTO(fd, out);
 
     SET_FS_ID(frame->root->uid, frame->root->gid);
+
+    if (name && strcmp(name, GF_XATTR_BRICK_LOAD_KEY) == 0) {
+        char *load = posix_brick_load_value(this);
+        if (!load) {
+            op_ret = -1;
+            op_errno = ENODATA;
+            goto out;
+        }
+        dict = dict_new();
+        if (!dict) {
+            GF_FREE(load);
+            op_ret = -1;
+            op_errno = ENOMEM;
+            goto out;
+        }
+        size = strlen(load);
+        ret = dict_set_dynptr(dict, (char *)name, load, size);
+        if (ret < 0) {
+            GF_FREE(load);
+            dict_unref(dict);
+            dict = NULL;
+            op_ret = -1;
+            op_errno = -ret;
+            goto out;
+        }
+        op_ret = size;
+        goto out;
+    }
 
     ret = posix_fd_ctx_get(fd, this, &pfd, &op_errno);
     if (ret < 0) {

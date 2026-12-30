@@ -24,7 +24,9 @@
 #include <sys/stat.h>
 #include <signal.h>
 #include <sys/uio.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
+#include <inttypes.h>
 
 #ifndef GF_BSD_HOST_OS
 #include <alloca.h>
@@ -48,6 +50,9 @@
 #include <glusterfs/events.h>
 #include "posix-gfid-path.h"
 #include <glusterfs/compat-uuid.h>
+#include <stdio.h>
+#include <glusterfs/logging.h>
+#include <glusterfs/run.h>
 #include "timer-wheel.h"
 
 // extern char *marker_xattrs[];
@@ -92,6 +97,510 @@
 #define SET_TIMESPEC_NSEC_OR_TIMEVAL_USEC(tv, nanosecs)                        \
     tv.tv_usec = nanosecs / 1000
 #endif
+
+static uint64_t
+posix_brick_load_now_ns(void)
+{
+    struct timespec ts = {
+        0,
+    };
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+static void
+posix_brick_load_unescape(const char *src, char *dst, size_t dst_size)
+{
+    size_t i = 0;
+    size_t j = 0;
+
+    if (!dst_size)
+        return;
+    while (src && src[i] && j + 1 < dst_size) {
+        if (src[i] == '\\' && src[i + 1] >= '0' && src[i + 1] <= '7' &&
+            src[i + 2] >= '0' && src[i + 2] <= '7' && src[i + 3] >= '0' &&
+            src[i + 3] <= '7') {
+            dst[j++] = (char)(((src[i + 1] - '0') << 6) |
+                              ((src[i + 2] - '0') << 3) |
+                              (src[i + 3] - '0'));
+            i += 4;
+        } else {
+            dst[j++] = src[i++];
+        }
+    }
+    dst[j] = '\0';
+}
+
+static int
+posix_brick_load_dev_from_majmin(unsigned int maj, unsigned int min, char *out,
+                                 size_t out_size)
+{
+    char link_path[64];
+    char target[PATH_MAX];
+    char *slash = NULL;
+    ssize_t n = 0;
+
+    snprintf(link_path, sizeof(link_path), "/sys/dev/block/%u:%u", maj, min);
+    n = readlink(link_path, target, sizeof(target) - 1);
+    if (n < 0)
+        return -1;
+    target[n] = '\0';
+    slash = strrchr(target, '/');
+    if (!slash || slash[1] == '\0')
+        return -1;
+    snprintf(out, out_size, "%s", slash + 1);
+    return 0;
+}
+
+static void
+posix_brick_load_parent_dev(const char *dev, char *out, size_t out_size)
+{
+    char path[PATH_MAX];
+    char part_path[PATH_MAX];
+    char resolved[PATH_MAX];
+    char *slash = NULL;
+
+    snprintf(path, sizeof(path), "/sys/class/block/%s", dev);
+    snprintf(part_path, sizeof(part_path), "%s/partition", path);
+    if (access(part_path, F_OK) == 0 && realpath(path, resolved) != NULL) {
+        slash = strrchr(resolved, '/');
+        if (slash) {
+            *slash = '\0';
+            slash = strrchr(resolved, '/');
+            if (slash && slash[1] != '\0') {
+                snprintf(out, out_size, "%s", slash + 1);
+                return;
+            }
+        }
+    }
+    snprintf(out, out_size, "%s", dev);
+}
+
+static int
+posix_brick_load_parse_dev_token(const char *tok, char *out, size_t out_size)
+{
+    unsigned int maj = 0;
+    unsigned int min = 0;
+    struct stat st = {
+        0,
+    };
+
+    if (!tok || !tok[0])
+        return -1;
+    if (tok[0] == '/') {
+        if (stat(tok, &st) == 0 && S_ISBLK(st.st_mode))
+            return posix_brick_load_dev_from_majmin(major(st.st_rdev),
+                                                    minor(st.st_rdev), out,
+                                                    out_size);
+        return -1;
+    }
+    if (sscanf(tok, "%u:%u", &maj, &min) == 2)
+        return posix_brick_load_dev_from_majmin(maj, min, out, out_size);
+    return -1;
+}
+
+static int
+posix_brick_load_dmsetup_origin(const char *mapper, char *out, size_t out_size)
+{
+    runner_t runner;
+    char buf[4096];
+    char linear_dev[64] = {
+        0,
+    };
+    char wc_dev[64] = {
+        0,
+    };
+    char *save = NULL;
+    char *tok = NULL;
+    const char *bin = "dmsetup";
+    FILE *fp = NULL;
+    int ret = -1;
+
+    if (access("/usr/sbin/dmsetup", X_OK) == 0)
+        bin = "/usr/sbin/dmsetup";
+
+    runinit(&runner);
+    runner_add_args(&runner, bin, "table", mapper, NULL);
+    runner_redir(&runner, STDOUT_FILENO, RUN_PIPE);
+    if (runner_start(&runner) != 0) {
+        runner_end(&runner);
+        return -1;
+    }
+    fp = runner_chio(&runner, STDOUT_FILENO);
+    if (fp) {
+        while (fgets(buf, sizeof(buf), fp) != NULL) {
+            char *nl = strchr(buf, '\n');
+            if (nl)
+                *nl = '\0';
+            save = NULL;
+            tok = strtok_r(buf, " \t", &save);
+            if (!tok)
+                continue;
+            if (tok[strlen(tok) - 1] == ':')
+                tok = strtok_r(NULL, " \t", &save);
+            if (!tok)
+                continue;
+            tok = strtok_r(NULL, " \t", &save); /* length */
+            if (!tok)
+                continue;
+            tok = strtok_r(NULL, " \t", &save); /* target */
+            if (!tok)
+                continue;
+            if (strcmp(tok, "writecache") == 0) {
+                tok = strtok_r(NULL, " \t", &save); /* type s|p */
+                if (!tok)
+                    continue;
+                tok = strtok_r(NULL, " \t", &save); /* origin device */
+                if (tok && posix_brick_load_parse_dev_token(
+                               tok, wc_dev, sizeof(wc_dev)) == 0)
+                    break;
+            } else if (strcmp(tok, "linear") == 0 && linear_dev[0] == '\0') {
+                tok = strtok_r(NULL, " \t", &save); /* device */
+                if (tok)
+                    posix_brick_load_parse_dev_token(tok, linear_dev,
+                                                     sizeof(linear_dev));
+            }
+        }
+    }
+    runner_end(&runner);
+
+    if (wc_dev[0]) {
+        snprintf(out, out_size, "%s", wc_dev);
+        ret = 0;
+    } else if (linear_dev[0]) {
+        snprintf(out, out_size, "%s", linear_dev);
+        ret = 0;
+    }
+    return ret;
+}
+
+static int
+posix_brick_load_resolve(xlator_t *this, const char *top,
+                         char *final_dev, size_t final_size)
+{
+    char cur[64];
+    char whole[64];
+    char next[64];
+    char mapper_path[PATH_MAX];
+    char mapper[128];
+    char stat_path[PATH_MAX];
+    FILE *fp = NULL;
+    int depth = 0;
+
+    snprintf(cur, sizeof(cur), "%s", top);
+    for (depth = 0; depth < 8; depth++) {
+        posix_brick_load_parent_dev(cur, whole, sizeof(whole));
+        snprintf(cur, sizeof(cur), "%s", whole);
+
+        snprintf(mapper_path, sizeof(mapper_path), "/sys/block/%s/dm/name",
+                 cur);
+        fp = fopen(mapper_path, "r");
+        if (!fp) {
+            snprintf(stat_path, sizeof(stat_path), "/sys/block/%s/stat", cur);
+            if (access(stat_path, R_OK) == 0) {
+                snprintf(final_dev, final_size, "%s", cur);
+                return 0;
+            }
+            gf_msg(this->name, GF_LOG_WARNING, 0, P_MSG_INVALID_ARGUMENT,
+                   "brick-load: cannot find sysfs stats for block device %s",
+                   cur);
+            return -1;
+        }
+        if (fgets(mapper, sizeof(mapper), fp) == NULL) {
+            fclose(fp);
+            return -1;
+        }
+        fclose(fp);
+        mapper[strcspn(mapper, "\r\n")] = '\0';
+        if (mapper[0] == '\0')
+            return -1;
+
+        if (posix_brick_load_dmsetup_origin(mapper, next, sizeof(next)) != 0) {
+            gf_msg(this->name, GF_LOG_WARNING, 0, P_MSG_INVALID_ARGUMENT,
+                   "brick-load: cannot resolve origin of dm device %s",
+                   mapper);
+            return -1;
+        }
+        snprintf(cur, sizeof(cur), "%s", next);
+    }
+    return -1;
+}
+
+static int
+posix_brick_load_find_top(xlator_t *this, char *top, size_t top_size)
+{
+    struct posix_private *priv = this->private;
+    FILE *fp = NULL;
+    char *line = NULL;
+    size_t line_cap = 0;
+    ssize_t nread = 0;
+    char base[PATH_MAX];
+    char best_mp[PATH_MAX] = {
+        0,
+    };
+    char best_src[PATH_MAX] = {
+        0,
+    };
+    unsigned int best_maj = 0;
+    unsigned int best_min = 0;
+    size_t best_len = 0;
+    char *slash = NULL;
+
+    if (realpath(priv->base_path, base) != NULL) {
+        /* use canonical path */
+    } else {
+        snprintf(base, sizeof(base), "%s", priv->base_path);
+    }
+    slash = strlen(base) > 1 ? strrchr(base, '/') : NULL;
+    if (slash && slash[1] == '\0')
+        *slash = '\0';
+
+    fp = fopen("/proc/self/mountinfo", "r");
+    if (!fp)
+        return -1;
+
+    while ((nread = getline(&line, &line_cap, fp)) != -1) {
+        char *save = NULL;
+        char *tok = NULL;
+        char mp[PATH_MAX] = {
+            0,
+        };
+        char src[PATH_MAX] = {
+            0,
+        };
+        unsigned int maj = 0;
+        unsigned int min = 0;
+        size_t mp_len = 0;
+
+        tok = strtok_r(line, " ", &save);
+        if (!tok)
+            continue;
+        tok = strtok_r(NULL, " ", &save);
+        if (!tok)
+            continue;
+        tok = strtok_r(NULL, " ", &save);
+        if (!tok || sscanf(tok, "%u:%u", &maj, &min) != 2)
+            continue;
+        tok = strtok_r(NULL, " ", &save);
+        if (!tok)
+            continue;
+        tok = strtok_r(NULL, " ", &save);
+        if (!tok)
+            continue;
+        posix_brick_load_unescape(tok, mp, sizeof(mp));
+        mp_len = strlen(mp);
+        if (!((mp_len == 1 && mp[0] == '/') ||
+              (strncmp(base, mp, mp_len) == 0 &&
+               (base[mp_len] == '\0' || base[mp_len] == '/'))))
+            continue;
+        while ((tok = strtok_r(NULL, " ", &save)) != NULL) {
+            if (strcmp(tok, "-") == 0)
+                break;
+        }
+        if (!tok)
+            continue;
+        tok = strtok_r(NULL, " ", &save); /* fstype */
+        if (!tok)
+            continue;
+        tok = strtok_r(NULL, " ", &save); /* source */
+        if (!tok)
+            continue;
+        posix_brick_load_unescape(tok, src, sizeof(src));
+        if (mp_len >= best_len) {
+            best_len = mp_len;
+            snprintf(best_mp, sizeof(best_mp), "%s", mp);
+            snprintf(best_src, sizeof(best_src), "%s", src);
+            best_maj = maj;
+            best_min = min;
+        }
+    }
+    free(line);
+    fclose(fp);
+
+    if (best_mp[0] == '\0')
+        return -1;
+
+    if (best_src[0] == '/') {
+        struct stat st = {
+            0,
+        };
+        if (stat(best_src, &st) == 0 && S_ISBLK(st.st_mode))
+            return posix_brick_load_dev_from_majmin(major(st.st_rdev),
+                                                    minor(st.st_rdev), top,
+                                                    top_size);
+    }
+    if (best_maj != 0 || best_min != 0)
+        return posix_brick_load_dev_from_majmin(best_maj, best_min, top,
+                                                top_size);
+    return -1;
+}
+
+static int
+posix_brick_load_read_ticks(const char *dev, uint64_t *ticks)
+{
+    char path[PATH_MAX];
+    char line[1024];
+    unsigned long long v[11] = {
+        0,
+    };
+    FILE *fp = NULL;
+    int n = 0;
+
+    snprintf(path, sizeof(path), "/sys/block/%s/stat", dev);
+    fp = fopen(path, "r");
+    if (!fp)
+        return -1;
+    if (fgets(line, sizeof(line), fp) == NULL) {
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+    n = sscanf(line,
+               "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+               &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7],
+               &v[8], &v[9], &v[10]);
+    if (n < 10)
+        return -1;
+    *ticks = (uint64_t)v[9];
+    return 0;
+}
+
+void
+posix_brick_load_init(xlator_t *this)
+{
+    struct posix_private *priv = NULL;
+    char top[64] = {
+        0,
+    };
+    char dev[64] = {
+        0,
+    };
+
+    if (!this || !this->private)
+        return;
+    priv = this->private;
+    LOCK_INIT(&priv->brick_load_lock);
+    snprintf(priv->brick_load.source, sizeof(priv->brick_load.source), "none");
+
+    if (posix_brick_load_find_top(this, top, sizeof(top)) != 0) {
+        gf_msg(this->name, GF_LOG_WARNING, 0, P_MSG_INVALID_ARGUMENT,
+               "brick-load: cannot determine block device for brick %s; "
+               "load metric is unavailable",
+               priv->base_path);
+        return;
+    }
+
+    if (posix_brick_load_resolve(this, top, dev, sizeof(dev)) == 0) {
+        snprintf(priv->brick_load.dev, sizeof(priv->brick_load.dev), "%s",
+                 dev);
+        snprintf(priv->brick_load.source, sizeof(priv->brick_load.source),
+                 "origin");
+        gf_msg(this->name, GF_LOG_INFO, 0, P_MSG_INVALID_ARGUMENT,
+               "brick-load: brick %s monitors origin block device %s",
+               priv->base_path, dev);
+    } else {
+        char whole[64] = {
+            0,
+        };
+        posix_brick_load_parent_dev(top, whole, sizeof(whole));
+        snprintf(priv->brick_load.dev, sizeof(priv->brick_load.dev), "%s",
+                 whole);
+        snprintf(priv->brick_load.source, sizeof(priv->brick_load.source),
+                 "fallback");
+        gf_msg(this->name, GF_LOG_WARNING, 0, P_MSG_INVALID_ARGUMENT,
+               "brick-load: cannot resolve origin for brick %s (top device "
+               "%s); using top-level block device %s as fallback",
+               priv->base_path, top, whole);
+    }
+}
+
+void
+posix_brick_load_fini(xlator_t *this)
+{
+    struct posix_private *priv = NULL;
+
+    if (!this || !this->private)
+        return;
+    priv = this->private;
+    LOCK_DESTROY(&priv->brick_load_lock);
+}
+
+char *
+posix_brick_load_value(xlator_t *this)
+{
+    struct posix_private *priv = NULL;
+    posix_brick_load_t *bl = NULL;
+    char out[256];
+    uint64_t now = 0;
+    uint64_t ticks = 0;
+    uint64_t age_ms = 0;
+    double util = 0.0;
+    int valid = 0;
+
+    if (!this || !this->private)
+        return NULL;
+    priv = this->private;
+    bl = &priv->brick_load;
+
+    LOCK(&priv->brick_load_lock);
+    {
+        now = posix_brick_load_now_ns();
+        util = bl->util;
+        if (bl->source[0] && strcmp(bl->source, "none") != 0 &&
+            bl->dev[0] &&
+            posix_brick_load_read_ticks(bl->dev, &ticks) == 0) {
+            if (bl->last_ns == 0) {
+                bl->last_ticks = ticks;
+                bl->last_ns = now;
+                bl->sample_ns = now;
+                bl->have_util = _gf_false;
+            } else {
+                uint64_t dt_ns = now >= bl->last_ns ? now - bl->last_ns : 0;
+                uint64_t dt_ms = dt_ns / 1000000ULL;
+                if (dt_ms < 500) {
+                    if (bl->have_util) {
+                        valid = 1;
+                        util = bl->util;
+                        age_ms = now >= bl->sample_ns
+                                     ? (now - bl->sample_ns) / 1000000ULL
+                                     : 0;
+                    }
+                } else if (dt_ms > 5000) {
+                    bl->last_ticks = ticks;
+                    bl->last_ns = now;
+                    bl->sample_ns = now;
+                    bl->have_util = _gf_false;
+                } else {
+                    uint64_t delta = ticks >= bl->last_ticks
+                                         ? ticks - bl->last_ticks
+                                         : 0;
+                    double u = ((double)delta * 100.0) / (double)dt_ms;
+                    if (u < 0.0)
+                        u = 0.0;
+                    if (u > 100.0)
+                        u = 100.0;
+                    bl->util = u;
+                    bl->sample_ns = now;
+                    bl->have_util = _gf_true;
+                    bl->last_ticks = ticks;
+                    bl->last_ns = now;
+                    valid = 1;
+                    util = u;
+                    age_ms = 0;
+                }
+            }
+        }
+        if (bl->source[0] == '\0')
+            snprintf(bl->source, sizeof(bl->source), "none");
+        snprintf(out, sizeof(out),
+                 "util=%.1f;source=%s;dev=%s;age_ms=%" PRIu64 ";valid=%d", util,
+                 bl->source, bl->dev[0] ? bl->dev : "none", age_ms, valid);
+    }
+    UNLOCK(&priv->brick_load_lock);
+    return gf_strdup(out);
+}
 
 int32_t
 posix_priv(xlator_t *this)
@@ -1006,6 +1515,7 @@ posix_init(xlator_t *this)
     }
 
     this->private = (void *)_private;
+    posix_brick_load_init(this);
     snprintf(dir_handle, sizeof(dir_handle), "%s/%s", _private->base_path,
              GF_HIDDEN_PATH);
     hdirfd = posix_create_open_directory_based_fd(this, _private->mount_lock,
@@ -1322,6 +1832,7 @@ posix_fini(xlator_t *this)
         priv->mount_lock = -1;
     }
 
+    posix_brick_load_fini(this);
     GF_FREE(priv->base_path);
     LOCK_DESTROY(&priv->lock);
     pthread_mutex_destroy(&priv->fsync_mutex);

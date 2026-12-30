@@ -815,6 +815,8 @@ __afr_inode_ctx_get(xlator_t *this, inode_t *inode)
     }
 
     ictx->spb_choice = -1;
+    ictx->sticky_read_child = -1;
+    ictx->sticky_read_ts = 0;
     ictx->read_subvol = 0;
     ictx->write_subvol = 0;
     ictx->lock_count = 0;
@@ -2274,6 +2276,246 @@ afr_local_biased_child(afr_private_t *priv, unsigned char *readable)
     return child;
 }
 
+#define AFR_BRICK_LOAD_BUSY_UTIL 80.0
+#define AFR_BRICK_LOAD_FRESH_MS 3000
+#define AFR_BRICK_LOAD_UNSUPPORTED_RETRY_MS 60000
+#define AFR_BRICK_LOAD_ERROR_RETRY_MS 2000
+
+enum afr_brick_load_state {
+    AFR_BRICK_LOAD_UNKNOWN = 0,
+    AFR_BRICK_LOAD_OK,
+    AFR_BRICK_LOAD_UNSUPPORTED,
+    AFR_BRICK_LOAD_ERROR,
+};
+
+static int64_t
+afr_brick_load_now_ms(void)
+{
+    struct timespec ts = {
+        0,
+    };
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static gf_boolean_t
+afr_brick_load_child_fresh(afr_private_t *priv, int child, int64_t now,
+                           double *util)
+{
+    if (!priv->brick_load_state || !priv->brick_load_util ||
+        !priv->brick_load_ts)
+        return _gf_false;
+    if (child < 0 || child >= priv->child_count)
+        return _gf_false;
+    if (priv->brick_load_state[child] != AFR_BRICK_LOAD_OK)
+        return _gf_false;
+    if (!priv->brick_load_ts[child])
+        return _gf_false;
+    if (now < (int64_t)priv->brick_load_ts[child])
+        return _gf_false;
+    if (now - (int64_t)priv->brick_load_ts[child] > AFR_BRICK_LOAD_FRESH_MS)
+        return _gf_false;
+    if (util)
+        *util = priv->brick_load_util[child];
+    return _gf_true;
+}
+
+static gf_boolean_t
+afr_brick_load_child_up(afr_private_t *priv, int child)
+{
+    if (!priv->child_up || child < 0 || child >= priv->child_count)
+        return _gf_false;
+    return priv->child_up[child] ? _gf_true : _gf_false;
+}
+
+static int
+afr_brick_load_better_child(afr_private_t *priv, int cand, double cand_util,
+                            int best, double best_util)
+{
+    gf_boolean_t cand_local = _gf_false;
+    gf_boolean_t best_local = _gf_false;
+
+    if (best < 0)
+        return 1;
+    if (cand_util < best_util - 0.0001)
+        return 1;
+    if (cand_util > best_util + 0.0001)
+        return 0;
+    cand_local = priv->local && priv->local[cand] ? _gf_true : _gf_false;
+    best_local = priv->local && priv->local[best] ? _gf_true : _gf_false;
+    if (cand_local && !best_local)
+        return 1;
+    if (!cand_local && best_local)
+        return 0;
+    return cand < best;
+}
+
+static int
+afr_disk_util_child(inode_t *inode, xlator_t *this, unsigned char *readable)
+{
+    afr_private_t *priv = this->private;
+    afr_inode_ctx_t *ctx = NULL;
+    int fallback = -1;
+    int cur = -1;
+    int best = -1;
+    int i = 0;
+    int old_child = -1;
+    int new_child = -1;
+    int64_t now = 0;
+    int64_t dwell_ms = 0;
+    uint32_t sticky_time = 0;
+    double hysteresis = 0.0;
+    double cur_util = 0.0;
+    double best_util = 0.0;
+    double u = 0.0;
+    gf_boolean_t cur_fresh = _gf_false;
+    gf_boolean_t have_fresh = _gf_false;
+
+    if (!inode || !priv->brick_load_state)
+        return afr_local_biased_child(priv, readable);
+
+    LOCK(&inode->lock);
+    {
+        ctx = __afr_inode_ctx_get(this, inode);
+        if (!ctx) {
+            UNLOCK(&inode->lock);
+            return afr_local_biased_child(priv, readable);
+        }
+
+        LOCK(&priv->brick_load_lock);
+        {
+            now = afr_brick_load_now_ms();
+            sticky_time = priv->read_load_sticky_time;
+            hysteresis = (double)priv->read_load_hysteresis;
+
+            if (sticky_time == 0) {
+                for (i = 0; i < priv->child_count; i++) {
+                    if (!readable[i] || AFR_IS_ARBITER_BRICK(priv, i) ||
+                        !afr_brick_load_child_up(priv, i))
+                        continue;
+                    if (!afr_brick_load_child_fresh(priv, i, now, &u))
+                        continue;
+                    if (afr_brick_load_better_child(priv, i, u, best,
+                                                    best_util)) {
+                        best = i;
+                        best_util = u;
+                    }
+                }
+                if (best >= 0) {
+                    ctx->sticky_read_child = best;
+                    ctx->sticky_read_ts = now;
+                    UNLOCK(&priv->brick_load_lock);
+                    UNLOCK(&inode->lock);
+                    return best;
+                }
+                fallback = afr_local_biased_child(priv, readable);
+                UNLOCK(&priv->brick_load_lock);
+                UNLOCK(&inode->lock);
+                return fallback;
+            }
+
+            cur = ctx->sticky_read_child;
+            if (cur >= 0 && cur < priv->child_count && readable[cur] &&
+                !AFR_IS_ARBITER_BRICK(priv, cur) &&
+                afr_brick_load_child_up(priv, cur)) {
+                cur_fresh = afr_brick_load_child_fresh(priv, cur, now,
+                                                       &cur_util);
+                if (cur_fresh) {
+                    if (cur_util < AFR_BRICK_LOAD_BUSY_UTIL) {
+                        UNLOCK(&priv->brick_load_lock);
+                        UNLOCK(&inode->lock);
+                        return cur;
+                    }
+                    dwell_ms = (int64_t)sticky_time * 1000;
+                    if (dwell_ms > 0 && now >= (int64_t)ctx->sticky_read_ts &&
+                        now - (int64_t)ctx->sticky_read_ts < dwell_ms) {
+                        UNLOCK(&priv->brick_load_lock);
+                        UNLOCK(&inode->lock);
+                        return cur;
+                    }
+                    for (i = 0; i < priv->child_count; i++) {
+                        if (i == cur || !readable[i] ||
+                            AFR_IS_ARBITER_BRICK(priv, i) ||
+                            !afr_brick_load_child_up(priv, i))
+                            continue;
+                        if (!afr_brick_load_child_fresh(priv, i, now, &u))
+                            continue;
+                        if (u >= cur_util)
+                            continue;
+                        if (u + hysteresis > cur_util + 0.0001)
+                            continue;
+                        if (afr_brick_load_better_child(priv, i, u, best,
+                                                        best_util)) {
+                            best = i;
+                            best_util = u;
+                        }
+                    }
+                    if (best >= 0) {
+                        old_child = cur;
+                        new_child = best;
+                        ctx->sticky_read_child = best;
+                        ctx->sticky_read_ts = now;
+                        UNLOCK(&priv->brick_load_lock);
+                        UNLOCK(&inode->lock);
+                        gf_msg(this->name, GF_LOG_DEBUG, 0,
+                               AFR_MSG_READ_SUBVOL_ERROR,
+                               "brick-load: switched read child %d -> %d "
+                               "(util %.1f -> %.1f, hysteresis %.0f)",
+                               old_child, new_child, cur_util, best_util,
+                               hysteresis);
+                        return new_child;
+                    }
+                    UNLOCK(&priv->brick_load_lock);
+                    UNLOCK(&inode->lock);
+                    return cur;
+                }
+                /* Current child metric is unknown/stale: fall back to
+                   local-biased least-pending selection. */
+                fallback = afr_local_biased_child(priv, readable);
+                UNLOCK(&priv->brick_load_lock);
+                UNLOCK(&inode->lock);
+                return fallback;
+            }
+
+            for (i = 0; i < priv->child_count; i++) {
+                if (!readable[i] || AFR_IS_ARBITER_BRICK(priv, i) ||
+                    !afr_brick_load_child_up(priv, i))
+                    continue;
+                if (!afr_brick_load_child_fresh(priv, i, now, &u))
+                    continue;
+                have_fresh = _gf_true;
+                if (afr_brick_load_better_child(priv, i, u, best, best_util)) {
+                    best = i;
+                    best_util = u;
+                }
+            }
+            if (best >= 0) {
+                old_child = cur;
+                new_child = best;
+                ctx->sticky_read_child = best;
+                ctx->sticky_read_ts = now;
+                UNLOCK(&priv->brick_load_lock);
+                UNLOCK(&inode->lock);
+                if (old_child != new_child) {
+                    gf_msg(this->name, GF_LOG_DEBUG, 0,
+                           AFR_MSG_READ_SUBVOL_ERROR,
+                           "brick-load: selected read child %d -> %d "
+                           "(util %.1f)",
+                           old_child, new_child, best_util);
+                }
+                return new_child;
+            }
+            (void)have_fresh;
+            fallback = afr_local_biased_child(priv, readable);
+            UNLOCK(&priv->brick_load_lock);
+        }
+    }
+    UNLOCK(&inode->lock);
+    return fallback;
+}
+
 static int
 afr_hash_child(afr_read_subvol_args_t *args, afr_private_t *priv,
                unsigned char *readable)
@@ -2323,6 +2565,9 @@ afr_hash_child(afr_read_subvol_args_t *args, afr_private_t *priv,
         case AFR_READ_POLICY_LOCAL_BIAS:
             child = afr_local_biased_child(priv, readable);
             break;
+        case AFR_READ_POLICY_DISK_UTIL:
+            child = afr_local_biased_child(priv, readable);
+            break;
     }
 
     return child;
@@ -2331,7 +2576,8 @@ afr_hash_child(afr_read_subvol_args_t *args, afr_private_t *priv,
 int
 afr_read_subvol_select_by_policy(inode_t *inode, xlator_t *this,
                                  unsigned char *readable,
-                                 afr_read_subvol_args_t *args)
+                                 afr_read_subvol_args_t *args,
+                                 gf_boolean_t for_read)
 {
     int i = 0;
     int read_subvol = -1;
@@ -2354,7 +2600,14 @@ afr_read_subvol_select_by_policy(inode_t *inode, xlator_t *this,
     }
 
     /* second preference - use hashed mode */
-    read_subvol = afr_hash_child(&local_args, priv, readable);
+    if (priv->hash_mode == AFR_READ_POLICY_DISK_UTIL) {
+        if (for_read && inode)
+            read_subvol = afr_disk_util_child(inode, this, readable);
+        else
+            read_subvol = afr_local_biased_child(priv, readable);
+    } else {
+        read_subvol = afr_hash_child(&local_args, priv, readable);
+    }
     if (read_subvol >= 0 && readable[read_subvol])
         return read_subvol;
 
@@ -2424,9 +2677,10 @@ afr_read_subvol_get(inode_t *inode, xlator_t *this, int *subvol_p,
 
     if (AFR_COUNT(intersection, priv->child_count) > 0)
         subvol = afr_read_subvol_select_by_policy(inode, this, intersection,
-                                                  args);
+                                                  args, _gf_false);
     else
-        subvol = afr_read_subvol_select_by_policy(inode, this, readable, args);
+        subvol = afr_read_subvol_select_by_policy(inode, this, readable, args,
+                                                  _gf_false);
     if (subvol_p)
         *subvol_p = subvol;
     if (event_p)
@@ -2868,7 +3122,8 @@ afr_read_subvol_decide(inode_t *inode, xlator_t *this,
 
     memcpy(readable, intersection, sizeof(*readable) * priv->child_count);
 
-    return afr_read_subvol_select_by_policy(inode, this, intersection, args);
+    return afr_read_subvol_select_by_policy(inode, this, intersection, args,
+                                            _gf_false);
 }
 
 static inline int
@@ -3235,6 +3490,319 @@ afr_attempt_local_discovery(xlator_t *this, int32_t child_index)
                       (void *)(long)child_index, priv->children[child_index],
                       priv->children[child_index]->fops->getxattr, &tmploc,
                       GF_XATTR_PATHINFO_KEY, NULL);
+}
+
+static void afr_brick_load_timer_cbk(void *data);
+
+static void
+afr_brick_load_timer_arm_locked(xlator_t *this, afr_private_t *priv,
+                                int64_t delay_ms)
+{
+    struct timespec delta = {
+        0,
+    };
+    xlator_t *old_this = THIS;
+    uint64_t now = (uint64_t)afr_brick_load_now_ms();
+    uint32_t jitter = (uint32_t)((now ^ (uint64_t)(uintptr_t)this) % 200);
+
+    delta.tv_sec = delay_ms / 1000;
+    delta.tv_nsec = ((delay_ms % 1000) + jitter) * 1000000ULL;
+    if (delta.tv_nsec >= 1000000000ULL) {
+        delta.tv_sec += delta.tv_nsec / 1000000000ULL;
+        delta.tv_nsec %= 1000000000ULL;
+    }
+    THIS = this;
+    priv->brick_load_timer = gf_timer_call_after(
+        this->ctx, delta, afr_brick_load_timer_cbk, this);
+    THIS = old_this;
+}
+
+static int
+afr_brick_load_parse(const char *val, int *valid, double *util, char *source,
+                     size_t source_size, uint64_t *age_ms)
+{
+    char *tmp = NULL;
+    char *save = NULL;
+    char *tok = NULL;
+
+    if (!val)
+        return -1;
+    tmp = gf_strdup(val);
+    if (!tmp)
+        return -1;
+    *valid = 0;
+    *util = 0.0;
+    *age_ms = 0;
+    if (source && source_size)
+        source[0] = '\0';
+
+    for (tok = strtok_r(tmp, ";", &save); tok;
+         tok = strtok_r(NULL, ";", &save)) {
+        char *eq = strchr(tok, '=');
+        if (!eq)
+            continue;
+        *eq = '\0';
+        if (strcmp(tok, "util") == 0) {
+            *util = strtod(eq + 1, NULL);
+        } else if (strcmp(tok, "valid") == 0) {
+            *valid = atoi(eq + 1);
+        } else if (strcmp(tok, "source") == 0 && source && source_size) {
+            snprintf(source, source_size, "%s", eq + 1);
+        } else if (strcmp(tok, "age_ms") == 0) {
+            *age_ms = strtoull(eq + 1, NULL, 10);
+        }
+    }
+    GF_FREE(tmp);
+    return 0;
+}
+
+static gf_boolean_t
+afr_brick_load_unsupported_errno(int32_t op_errno)
+{
+    return (op_errno == ENODATA || op_errno == ENOATTR ||
+            op_errno == ENOTSUP || op_errno == EOPNOTSUPP ||
+            op_errno == EPERM || op_errno == EACCES || op_errno == ENOSYS)
+               ? _gf_true
+               : _gf_false;
+}
+
+static int32_t
+afr_brick_load_probe_cbk(call_frame_t *frame, void *cookie, xlator_t *this,
+                         int32_t op_ret, int32_t op_errno, dict_t *dict,
+                         dict_t *xdata)
+{
+    afr_private_t *priv = NULL;
+    int idx = (int)(long)cookie;
+    int valid = 0;
+    int parsed = -1;
+    int64_t now = 0;
+    double util = 0.0;
+    uint64_t age_ms = 0;
+    char source[16] = {
+        0,
+    };
+    char valbuf[256];
+    data_t *val = NULL;
+
+    priv = this ? this->private : NULL;
+    if (!priv)
+        goto out;
+
+    if (op_ret >= 0 && dict)
+        val = dict_get(dict, GF_XATTR_BRICK_LOAD_KEY);
+    if (val && val->data && val->len) {
+        size_t len = val->len < sizeof(valbuf) - 1 ? val->len
+                                                   : sizeof(valbuf) - 1;
+        memcpy(valbuf, val->data, len);
+        valbuf[len] = '\0';
+        parsed = afr_brick_load_parse(valbuf, &valid, &util, source,
+                                      sizeof(source), &age_ms);
+    }
+
+    now = afr_brick_load_now_ms();
+    LOCK(&priv->brick_load_lock);
+    {
+        if (idx >= 0 && idx < priv->child_count && priv->brick_load_state &&
+            priv->brick_load_inflight) {
+            priv->brick_load_inflight[idx] = 0;
+            if (op_ret < 0) {
+                if (afr_brick_load_unsupported_errno(op_errno)) {
+                    if (priv->brick_load_state[idx] !=
+                        AFR_BRICK_LOAD_UNSUPPORTED) {
+                        gf_msg_debug(this->name, 0,
+                                     "brick-load: probe not supported by "
+                                     "%s (errno %d), using fallback",
+                                     priv->children[idx]->name, op_errno);
+                    }
+                    priv->brick_load_state[idx] =
+                        AFR_BRICK_LOAD_UNSUPPORTED;
+                    priv->brick_load_retry_ts[idx] =
+                        (uint64_t)now +
+                        AFR_BRICK_LOAD_UNSUPPORTED_RETRY_MS;
+                } else {
+                    priv->brick_load_state[idx] = AFR_BRICK_LOAD_ERROR;
+                    priv->brick_load_retry_ts[idx] =
+                        (uint64_t)now + AFR_BRICK_LOAD_ERROR_RETRY_MS;
+                }
+                priv->brick_load_ts[idx] = 0;
+            } else if (parsed != 0) {
+                priv->brick_load_state[idx] = AFR_BRICK_LOAD_ERROR;
+                priv->brick_load_retry_ts[idx] =
+                    (uint64_t)now + AFR_BRICK_LOAD_ERROR_RETRY_MS;
+                priv->brick_load_ts[idx] = 0;
+            } else if (valid && strcmp(source, "none") != 0 &&
+                       util >= 0.0 && util <= 100.0 &&
+                       age_ms <= AFR_BRICK_LOAD_FRESH_MS) {
+                priv->brick_load_state[idx] = AFR_BRICK_LOAD_OK;
+                priv->brick_load_util[idx] = util;
+                priv->brick_load_ts[idx] =
+                    (uint64_t)(now - (int64_t)age_ms);
+                priv->brick_load_retry_ts[idx] = 0;
+            } else {
+                priv->brick_load_state[idx] = AFR_BRICK_LOAD_UNKNOWN;
+                priv->brick_load_ts[idx] = 0;
+                priv->brick_load_retry_ts[idx] = (uint64_t)now;
+            }
+        }
+    }
+    UNLOCK(&priv->brick_load_lock);
+out:
+    if (frame && frame->root)
+        STACK_DESTROY(frame->root);
+    return 0;
+}
+
+static void
+afr_brick_load_probe_all(xlator_t *this)
+{
+    afr_private_t *priv = this->private;
+    int64_t now = 0;
+    int i = 0;
+
+    if (!priv || !priv->brick_load_state || !priv->brick_load_inflight)
+        return;
+    if (priv->hash_mode != AFR_READ_POLICY_DISK_UTIL || priv->shd.iamshd ||
+        priv->nfsd.iamnfsd)
+        return;
+
+    now = afr_brick_load_now_ms();
+    for (i = 0; i < priv->child_count; i++) {
+        call_frame_t *newframe = NULL;
+        loc_t tmploc = {
+            0,
+        };
+        gf_boolean_t skip = _gf_false;
+
+        if (AFR_IS_ARBITER_BRICK(priv, i) || !priv->child_up ||
+            !priv->child_up[i])
+            continue;
+
+        LOCK(&priv->brick_load_lock);
+        {
+            if (priv->brick_load_inflight[i]) {
+                skip = _gf_true;
+            } else if ((priv->brick_load_state[i] ==
+                            AFR_BRICK_LOAD_UNSUPPORTED ||
+                        priv->brick_load_state[i] == AFR_BRICK_LOAD_ERROR) &&
+                       priv->brick_load_retry_ts[i] > (uint64_t)now) {
+                skip = _gf_true;
+            } else {
+                priv->brick_load_inflight[i] = 1;
+            }
+        }
+        UNLOCK(&priv->brick_load_lock);
+        if (skip)
+            continue;
+
+        newframe = create_frame(this, this->ctx->pool);
+        if (!newframe) {
+            LOCK(&priv->brick_load_lock);
+            priv->brick_load_inflight[i] = 0;
+            UNLOCK(&priv->brick_load_lock);
+            continue;
+        }
+        tmploc.gfid[sizeof(tmploc.gfid) - 1] = 1;
+        STACK_WIND_COOKIE(newframe, afr_brick_load_probe_cbk, (void *)(long)i,
+                          priv->children[i],
+                          priv->children[i]->fops->getxattr, &tmploc,
+                          GF_XATTR_BRICK_LOAD_KEY, NULL);
+    }
+}
+
+static void
+afr_brick_load_timer_cbk(void *data)
+{
+    xlator_t *this = data;
+    afr_private_t *priv = NULL;
+    gf_boolean_t enabled = _gf_false;
+
+    if (!this || !this->private)
+        return;
+    priv = this->private;
+    LOCK(&priv->brick_load_lock);
+    {
+        priv->brick_load_timer = NULL;
+        enabled = priv->brick_load_timer_enabled;
+        if (enabled)
+            afr_brick_load_timer_arm_locked(this, priv, 1000);
+    }
+    UNLOCK(&priv->brick_load_lock);
+    if (enabled)
+        afr_brick_load_probe_all(this);
+}
+
+void
+afr_brick_load_timer_update(xlator_t *this)
+{
+    afr_private_t *priv = NULL;
+    gf_boolean_t want = _gf_false;
+
+    if (!this || !this->private)
+        return;
+    priv = this->private;
+    want = (priv->hash_mode == AFR_READ_POLICY_DISK_UTIL) &&
+           !priv->shd.iamshd && !priv->nfsd.iamnfsd &&
+           priv->brick_load_state != NULL;
+
+    LOCK(&priv->brick_load_lock);
+    {
+        if (want) {
+            if (!priv->brick_load_timer_enabled ||
+                priv->brick_load_timer == NULL) {
+                priv->brick_load_timer_enabled = _gf_true;
+                if (priv->brick_load_timer == NULL)
+                    afr_brick_load_timer_arm_locked(this, priv, 100);
+            }
+        } else {
+            priv->brick_load_timer_enabled = _gf_false;
+            if (priv->brick_load_timer) {
+                gf_timer_call_cancel(this->ctx, priv->brick_load_timer);
+                priv->brick_load_timer = NULL;
+            }
+        }
+    }
+    UNLOCK(&priv->brick_load_lock);
+}
+
+void
+afr_brick_load_timer_stop(xlator_t *this)
+{
+    afr_private_t *priv = NULL;
+
+    if (!this || !this->private)
+        return;
+    priv = this->private;
+    LOCK(&priv->brick_load_lock);
+    {
+        priv->brick_load_timer_enabled = _gf_false;
+        if (priv->brick_load_timer) {
+            gf_timer_call_cancel(this->ctx, priv->brick_load_timer);
+            priv->brick_load_timer = NULL;
+        }
+    }
+    UNLOCK(&priv->brick_load_lock);
+}
+
+void
+afr_brick_load_reset_child(xlator_t *this, int child_index)
+{
+    afr_private_t *priv = NULL;
+
+    if (!this || !this->private)
+        return;
+    priv = this->private;
+    if (!priv->brick_load_state || child_index < 0 ||
+        child_index >= priv->child_count)
+        return;
+    LOCK(&priv->brick_load_lock);
+    {
+        priv->brick_load_state[child_index] = AFR_BRICK_LOAD_UNKNOWN;
+        priv->brick_load_util[child_index] = 0.0;
+        priv->brick_load_ts[child_index] = 0;
+        priv->brick_load_retry_ts[child_index] = 0;
+        priv->brick_load_inflight[child_index] = 0;
+    }
+    UNLOCK(&priv->brick_load_lock);
 }
 
 static int
@@ -3886,7 +4454,8 @@ afr_discover(call_frame_t *frame, xlator_t *this, loc_t *loc, dict_t *xattr_req)
 
     if (__is_root_gfid(loc->inode->gfid)) {
         if ((priv->choose_local ||
-             priv->hash_mode == AFR_READ_POLICY_LOCAL_BIAS) &&
+             priv->hash_mode == AFR_READ_POLICY_LOCAL_BIAS ||
+             priv->hash_mode == AFR_READ_POLICY_DISK_UTIL) &&
             !priv->did_discovery) {
             /* Logic to detect which subvolumes of AFR are
                local, in order to prefer them for reads
@@ -6008,6 +6577,7 @@ __afr_handle_child_up_event(xlator_t *this, xlator_t *child_xlator,
         priv->event_generation++;
     }
     priv->child_up[idx] = 1;
+    afr_brick_load_reset_child(this, idx);
 
     *call_psh = 1;
     *up_child = idx;
@@ -6689,6 +7259,12 @@ afr_priv_destroy(afr_private_t *priv)
     }
 
     GF_FREE(priv->pending_reads);
+    GF_FREE(priv->brick_load_state);
+    GF_FREE(priv->brick_load_inflight);
+    GF_FREE(priv->brick_load_util);
+    GF_FREE(priv->brick_load_ts);
+    GF_FREE(priv->brick_load_retry_ts);
+    LOCK_DESTROY(&priv->brick_load_lock);
     GF_FREE(priv->local);
     GF_FREE(priv->pending_key);
     GF_FREE(priv->children);

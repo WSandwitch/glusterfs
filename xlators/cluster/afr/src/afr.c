@@ -238,8 +238,20 @@ reconfigure(xlator_t *this, dict_t *options)
 
     if (hash_mode_old != priv->hash_mode &&
         (hash_mode_old == AFR_READ_POLICY_LOCAL_BIAS ||
-         priv->hash_mode == AFR_READ_POLICY_LOCAL_BIAS))
+         priv->hash_mode == AFR_READ_POLICY_LOCAL_BIAS ||
+         hash_mode_old == AFR_READ_POLICY_DISK_UTIL ||
+         priv->hash_mode == AFR_READ_POLICY_DISK_UTIL))
         priv->did_discovery = _gf_false;
+
+    GF_OPTION_RECONF("read-load-sticky-time", priv->read_load_sticky_time,
+                     options, uint32, out);
+    GF_OPTION_RECONF("read-load-hysteresis", priv->read_load_hysteresis,
+                     options, uint32, out);
+    if (priv->hash_mode == AFR_READ_POLICY_DISK_UTIL && priv->choose_local) {
+        gf_msg(this->name, GF_LOG_WARNING, 0, AFR_MSG_VOL_MISCONFIGURED,
+               "read-hash-mode 7 requires choose-local off; local "
+               "read_child will override load-based selection");
+    }
 
     if (read_subvol) {
         index = xlator_subvolume_index(this, read_subvol);
@@ -328,6 +340,7 @@ reconfigure(xlator_t *this, dict_t *options)
             afr_selfheal_childup(this, priv);
     }
 
+    afr_brick_load_timer_update(this);
     ret = 0;
 out:
     return ret;
@@ -455,6 +468,7 @@ init(xlator_t *this)
     INIT_LIST_HEAD(&priv->saved_locks);
     INIT_LIST_HEAD(&priv->lk_healq);
     LOCK_INIT(&priv->lock);
+    LOCK_INIT(&priv->brick_load_lock);
 
     child_count = xlator_subvolume_count(this);
 
@@ -499,8 +513,38 @@ init(xlator_t *this)
 
     priv->pending_reads = GF_CALLOC(sizeof(*priv->pending_reads),
                                     priv->child_count, gf_afr_mt_atomic_t);
+    priv->brick_load_state = GF_CALLOC(priv->child_count,
+                                       sizeof(*priv->brick_load_state),
+                                       gf_afr_mt_char);
+    priv->brick_load_inflight = GF_CALLOC(priv->child_count,
+                                          sizeof(*priv->brick_load_inflight),
+                                          gf_afr_mt_char);
+    priv->brick_load_util = GF_CALLOC(priv->child_count,
+                                      sizeof(*priv->brick_load_util),
+                                      gf_afr_mt_double_t);
+    priv->brick_load_ts = GF_CALLOC(priv->child_count,
+                                    sizeof(*priv->brick_load_ts),
+                                    gf_afr_mt_uint64_t);
+    priv->brick_load_retry_ts = GF_CALLOC(priv->child_count,
+                                          sizeof(*priv->brick_load_retry_ts),
+                                          gf_afr_mt_uint64_t);
+    if (!priv->pending_reads || !priv->brick_load_state ||
+        !priv->brick_load_inflight || !priv->brick_load_util ||
+        !priv->brick_load_ts || !priv->brick_load_retry_ts) {
+        ret = -ENOMEM;
+        goto out;
+    }
 
     GF_OPTION_INIT("read-hash-mode", priv->hash_mode, uint32, out);
+    GF_OPTION_INIT("read-load-sticky-time", priv->read_load_sticky_time,
+                   uint32, out);
+    GF_OPTION_INIT("read-load-hysteresis", priv->read_load_hysteresis, uint32,
+                   out);
+    if (priv->hash_mode == AFR_READ_POLICY_DISK_UTIL && priv->choose_local) {
+        gf_msg(this->name, GF_LOG_WARNING, 0, AFR_MSG_VOL_MISCONFIGURED,
+               "read-hash-mode 7 requires choose-local off; local "
+               "read_child will override load-based selection");
+    }
 
     priv->favorite_child = -1;
 
@@ -667,6 +711,7 @@ init(xlator_t *this)
         goto out;
     }
 
+    afr_brick_load_timer_update(this);
     ret = 0;
 out:
     return ret;
@@ -742,6 +787,7 @@ fini(xlator_t *this)
     priv = this->private;
 
     afr_selfheal_daemon_fini(this);
+    afr_brick_load_timer_stop(this);
     GF_ASSERT(list_empty(&priv->saved_locks));
 
     LOCK(&priv->lock);
@@ -860,10 +906,11 @@ struct volume_options options[] = {
     {.key = {"read-hash-mode"},
      .type = GF_OPTION_TYPE_INT,
      .min = 0,
-     .max = 6,
+     .max = 7,
      .default_value = "1",
      .op_version = {2},
-     .flags = OPT_FLAG_CLIENT_OPT | OPT_FLAG_SETTABLE | OPT_FLAG_DOC,
+     .flags = OPT_FLAG_CLIENT_OPT | OPT_FLAG_SETTABLE | OPT_FLAG_DOC |
+              OPT_FLAG_RANGE,
      .tags = {"replicate"},
      .description =
          "inode-read fops happen only on one of the bricks in "
@@ -880,7 +927,40 @@ struct volume_options options[] = {
          "6 = Local-priority least outstanding reads: prefer a local "
          "brick, but spill reads to remote bricks when local pending "
          "reads exceed remote pending reads by more than "
-         "AFR_LOCAL_READ_BIAS."},
+         "AFR_LOCAL_READ_BIAS.\n"
+         "7 = Disk-utilization-aware sticky read selection: monitor the "
+         "origin block device utilization reported by bricks, keep a file "
+         "on its current child while util is below 80%, and switch to a "
+         "child with enough headroom when it is busy. Requires "
+         "choose-local off and bricks with brick-load support; falls back "
+         "to mode 6 when metrics are unavailable."},
+    {.key = {"read-load-sticky-time"},
+     .type = GF_OPTION_TYPE_INT,
+     .min = 0,
+     .max = 86400,
+     .default_value = "5",
+     .op_version = {2},
+     .flags = OPT_FLAG_CLIENT_OPT | OPT_FLAG_SETTABLE | OPT_FLAG_DOC |
+              OPT_FLAG_RANGE,
+     .tags = {"replicate"},
+     .description = "Sticky time in seconds for read-hash-mode 7. A file "
+                    "is kept on its current read child for at least this "
+                    "long after selection/switching, and the same interval "
+                    "is the minimum dwell time between switches. 0 disables "
+                    "stickiness and re-evaluates load on every read."},
+    {.key = {"read-load-hysteresis"},
+     .type = GF_OPTION_TYPE_INT,
+     .min = 0,
+     .max = 100,
+     .default_value = "25",
+     .op_version = {2},
+     .flags = OPT_FLAG_CLIENT_OPT | OPT_FLAG_SETTABLE | OPT_FLAG_DOC |
+              OPT_FLAG_RANGE,
+     .tags = {"replicate"},
+     .description = "Hysteresis in percentage points for read-hash-mode 7. "
+                    "When the current child is busy (util >= 80%), AFR only "
+                    "switches to an alternative child if "
+                    "util_alt <= util_current - hysteresis."},
     {
         .key = {"choose-local"},
         .type = GF_OPTION_TYPE_BOOL,

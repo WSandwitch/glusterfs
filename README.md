@@ -71,6 +71,35 @@ on top of upstream:
 - Files: `xlators/performance/md-cache/src/md-cache.c`,
   `xlators/performance/readdir-ahead/src/readdir-ahead.c`.
 
+### AFR read-hash-mode 7: disk-utilization-aware reads (`this branch`)
+
+- New value `7` for `cluster.read-hash-mode`. Each brick reports the
+  utilization of the block device backing its brick filesystem (resolving
+  `mountinfo` -> device-mapper -> writecache origin -> physical disk; top
+  block device as fallback) through a service `getxattr`
+  `trusted.glusterfs.brick-load` with value
+  `util=<percent>;source=origin|fallback|none;dev=<dev>;age_ms=<ms>;valid=0|1`.
+- `util` is computed from `delta(io_ticks) / dt * 100` using the brick-load
+  probe (about 1 s with jitter, async, negative cache for unsupported
+  bricks).
+- The client keeps a per-inode sticky read child (`cluster.read-load-sticky-time`,
+  default 5 s). While the current child has `util < 80%` it stays selected;
+  when busy, it switches only to a child with enough headroom:
+  `util_alt <= util_current - cluster.read-load-hysteresis` (default 25
+  percentage points, range 0..100; 0 disables hysteresis). If all children
+  are busy or probe metrics are unavailable/unsupported, selection falls back
+  to mode 6 (local-biased least-pending).
+- Mode 7 is intended to be used with `choose-local off`; an explicit
+  `read-subvolume` still takes priority. Only data reads (`readv`) use the
+  disk-utilization sticky selection; lookup/stat/metadata keep the fallback
+  behavior. Sticky state is kept in memory in `afr_inode_ctx_t`.
+- Files: `libglusterfs/src/glusterfs/glusterfs.h`,
+  `xlators/storage/posix/src/posix-common.c`, `posix.h`,
+  `posix-inode-fd-ops.c`, `posix-helpers.c`,
+  `xlators/cluster/afr/src/afr-common.c`, `afr.c`, `afr.h`,
+  `afr-read-txn.c`, `afr-mem-types.h`,
+  `xlators/mgmt/glusterd/src/glusterd-volume-set.c`.
+
 ## Development
   The development workflow is documented in [Contributors guide](CONTRIBUTING.md)
 

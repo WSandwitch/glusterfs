@@ -153,6 +153,16 @@ struct posix_diskxl {
     gf_boolean_t is_use;
 };
 
+typedef struct {
+    char dev[64];
+    char source[16];
+    uint64_t last_ticks;
+    uint64_t last_ns;
+    uint64_t sample_ns;
+    double util;
+    gf_boolean_t have_util;
+} posix_brick_load_t;
+
 struct posix_private {
     char *base_path;
     int32_t base_path_length;
@@ -295,7 +305,17 @@ struct posix_private {
     pthread_mutex_t cq_mutex;
 #endif
     void *pxl;
+
+    gf_lock_t brick_load_lock;
+    posix_brick_load_t brick_load;
 };
+
+void
+posix_brick_load_init(xlator_t *this);
+void
+posix_brick_load_fini(xlator_t *this);
+char *
+posix_brick_load_value(xlator_t *this);
 
 typedef struct {
     call_frame_t *frame;
